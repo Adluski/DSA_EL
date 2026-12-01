@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checkout - Fernway Shop</title><link rel="stylesheet" href="/style.css"></head>
+<body data-page="checkout">
+<header><nav><a class="brand" href="/">Fernway Shop</a><a href="/products.html">Products</a>
+<a href="/cart.html">Cart</a><a href="/login.html">Login</a></nav></header>
+<main>
+<h1>Checkout</h1><p>You must be logged in. Test cards: 4242 4242 4242 4242 works, 4000 0000 0000 0002 is declined.</p>
+<form id="checkout"><label>Address<input id="addr" autocomplete="street-address"></label><label>Coupon<input id="coupon"></label>
+<label>Card number<input id="card" inputmode="numeric" autocomplete="cc-number"></label><button>Place order</button></form>
+<div id="msg"></div>
+</main>
+<script src="/shop.js"></script>
+</body>
+</html>

@@ -35,3 +35,24 @@ Load `bgl_records.txt` with option 6 in `app/menu` or by dropping it onto the de
 
 Citation: Zhu, J., et al. (2023). Loghub: A Large Collection of System Log
 Datasets for AI-driven Log Analytics. ISSRE.
+
+## Live website logs (`live/`)
+
+A dummy shop whose traffic is logged into the index while it runs. Python
+standard library only; the C index is loaded with `ctypes` from `live/liveindex.so`.
+
+    make -C live run
+
+Then open http://localhost:8080 (the shop) and http://localhost:8080/dashboard.
+
+- Every shop request, and every request from the built-in visitor simulator
+  (100 events/s, `python3 server.py --rate N`), adds one record: time in ms since
+  start and an event type 0..31 (`live/www/events.json`; 16..31 are errors).
+  Records also go to `live/logs/access.log`. Dashboard traffic is not logged.
+- `live/liveindex.c`: older records are in the PGM-index + wavelet tree, the newest
+  (under 4096) in a buffer scanned directly; a full buffer rebuilds the index.
+- The dashboard shows the live feed, errors per type over the last 60 s, and a
+  query form that checks the C index answer against brute force.
+  "Start outage" makes product and checkout requests fail with
+  `DB_TIMEOUT_500` / `SLOW_RESPONSE` for 60 s.
+- `make -C live test` (sanitizers) and `make -C live bench` (rebuild time).

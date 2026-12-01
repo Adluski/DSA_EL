@@ -2,3 +2,6 @@ build/
 *.o
 a.out
 app/vendor/
+live/logs/
+live/liveindex.so
+__pycache__/

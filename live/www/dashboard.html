@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shop Log Dashboard</title>
+<style>
+  :root { --ink: #1f2a24; --muted: #66706a; --line: #d9dfd6; --bg: #f4f6f2; --card: #fff;
+          --accent: #2f6f4f; --bad: #b3261e; --badbg: #fbe9e7; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, sans-serif; color: var(--ink); background: var(--bg); }
+  main { max-width: 1200px; margin: 0 auto; padding: 16px; display: grid; gap: 16px;
+         grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+  header { max-width: 1200px; margin: 0 auto; padding: 16px 16px 0; display: flex; gap: 24px; align-items: center; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0 auto 0 0; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px; min-width: 0; }
+  .wide { grid-column: 1 / -1; }
+  .stat b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); font-size: 13px; }
+  #outage { font-weight: 700; padding: 6px 10px; border-radius: 6px; background: #e7f1ea; color: var(--accent); }
+  #outage.on { background: var(--bad); color: #fff; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; font: inherit; cursor: pointer; }
+  button.danger { background: var(--bad); }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  td, th { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .scroll { overflow-x: auto; }
+  tr.err td { color: var(--bad); }
+  .bar { height: 10px; background: var(--bad); border-radius: 2px; min-width: 1px; }
+  form { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: end; margin-bottom: 10px; }
+  label { font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
+  select, input { font: inherit; padding: 5px; border: 1px solid var(--line); border-radius: 6px; }
+  input[type=number] { width: 120px; }
+  .ok { color: var(--accent); font-weight: 700; }
+  .mismatch { color: #fff; background: var(--bad); font-weight: 700; padding: 0 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Shop Log Dashboard</h1>
+  <div class="stat"><b id="size">-</b><span>total records</span></div>
+  <div class="stat"><b id="rebuild">-</b><span>last index rebuild</span></div>
+  <div class="stat"><b id="clamped">-</b><span>clamped / rejected</span></div>
+  <div id="outage">OUTAGE OFF</div>
+  <button class="danger" id="start">Start outage</button>
+</header>
+<main>
+  <section class="card">
+    <h2>Live feed (last 30 events)</h2>
+    <div class="scroll"><table><thead><tr><th>time</th><th>event</th><th>status</th><th>request</th><th>from</th></tr></thead>
+    <tbody id="feed"></tbody></table></div>
+  </section>
+  <section class="card">
+    <h2>Errors per type, last 60 s (from the C index)</h2>
+    <table><tbody id="errors"></tbody></table>
+  </section>
+  <section class="card wide">
+    <h2>Query: how many events with type X..Y in a time range?</h2>
+    <form id="query">
+      <label>Type X<select id="x"></select></label>
+      <label>Type Y<select id="y"></select></label>
+      <label><span><input type="radio" name="mode" value="n" checked> last N seconds</span><input type="number" id="n" value="60" min="0"></label>
+      <label><span><input type="radio" name="mode" value="ab"> A (ms)</span><input type="number" id="a" value="0" min="0"></label>
+      <label>B (ms)<input type="number" id="b" min="0" placeholder="now"></label>
+      <button>Run query</button>
+    </form>
+    <div class="scroll"><table><thead><tr><th>types</th><th>A..B (ms)</th><th>records</th><th>C index</th><th>brute force</th>
+      <th>check</th><th>index time</th><th>brute time</th></tr></thead><tbody id="results"></tbody></table></div>
+  </section>
+</main>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const clock = (ms) => (ms / 1000).toFixed(3) + " s";
+let NAMES = [];
+
+async function tick() {
+  try {
+    const s = await (await fetch("/api/status")).json();
+    $("#size").textContent = s.size.toLocaleString();
+    $("#rebuild").textContent = s.last_rebuild_ms ? s.last_rebuild_ms.toFixed(2) + " ms" : "not yet";
+    $("#clamped").textContent = s.clamped + " / " + s.rejected;
+    $("#outage").textContent = s.outage_left ? `OUTAGE ON (${s.outage_left} s left)` : "OUTAGE OFF";
+    $("#outage").className = s.outage_left ? "on" : "";
+    $("#feed").innerHTML = s.feed.map((e) => `<tr class="${e.type >= 16 ? "err" : ""}"><td>${clock(e.t)}</td>
+      <td>${esc(NAMES[e.type])}</td><td>${e.status}</td><td>${esc(e.method + " " + e.path)}</td><td>${esc(e.who)}</td></tr>`).join("");
+    const max = Math.max(1, ...s.errors);
+    $("#errors").innerHTML = s.errors.map((c, i) => `<tr class="${c ? "err" : ""}"><td>${16 + i} ${esc(NAMES[16 + i])}</td>
+      <td style="width:40%"><div class="bar" style="width:${(100 * c) / max}%"></div></td><td>${c}</td></tr>`).join("");
+  } catch (e) {
+    $("#outage").textContent = "server not reachable";
+  }
+}
+
+async function query(e) {
+  e.preventDefault();
+  const p = new URLSearchParams({ x: $("#x").value, y: $("#y").value });
+  if (document.querySelector("input[name=mode]:checked").value === "n") p.set("n", $("#n").value || 0);
+  else { p.set("a", $("#a").value || 0); if ($("#b").value) p.set("b", $("#b").value); }
+  const r = await (await fetch("/api/query?" + p)).json();
+  if (r.error) return alert(r.error);
+  $("#results").insertAdjacentHTML("afterbegin", `<tr><td>${r.x}..${r.y}</td><td>${r.A}..${r.B}</td>
+    <td>${r.size.toLocaleString()}</td><td>${r.index}</td><td>${r.brute}</td>
+    <td>${r.match ? '<span class="ok">match</span>' : '<span class="mismatch">MISMATCH</span>'}</td>
+    <td>${r.index_us.toFixed(1)} µs</td><td>${r.brute_us.toFixed(1)} µs</td></tr>`);
+}
+
+(async () => {
+  NAMES = await (await fetch("/events.json")).json();
+  const opts = NAMES.map((n, i) => `<option value="${i}">${i} ${esc(n)}</option>`).join("");
+  $("#x").innerHTML = $("#y").innerHTML = opts;
+  $("#x").value = 16; $("#y").value = 31;
+  $("#query").onsubmit = query;
+  $("#start").onclick = async () => { await fetch("/api/outage", { method: "POST" }); tick(); };
+  tick();
+  setInterval(tick, 1000);
+})();
+</script>
+</body>
+</html>

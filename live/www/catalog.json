@@ -1,0 +1,14 @@
+[
+ {"id": 1, "name": "Canvas Backpack", "price": 49.00, "stock": 25, "desc": "Waxed canvas, 22 L, laptop sleeve."},
+ {"id": 2, "name": "Steel Water Bottle", "price": 19.50, "stock": 80, "desc": "Keeps drinks cold for 24 hours."},
+ {"id": 3, "name": "Wool Beanie", "price": 15.00, "stock": 0, "desc": "Merino wool, one size."},
+ {"id": 4, "name": "Desk Lamp", "price": 34.99, "stock": 12, "desc": "Warm LED, three brightness levels."},
+ {"id": 5, "name": "Notebook Set", "price": 9.99, "stock": 200, "desc": "Three dotted A5 notebooks."},
+ {"id": 6, "name": "Wireless Mouse", "price": 24.00, "stock": 40, "desc": "Silent clicks, USB-C charging."},
+ {"id": 7, "name": "Coffee Grinder", "price": 59.00, "stock": 3, "desc": "Burr grinder, 15 grind settings."},
+ {"id": 8, "name": "Rain Jacket", "price": 89.00, "stock": 0, "desc": "Packable, fully seam-sealed."},
+ {"id": 9, "name": "Plant Pot", "price": 12.00, "stock": 60, "desc": "Glazed ceramic with drainage hole."},
+ {"id": 10, "name": "Headphones", "price": 129.00, "stock": 8, "desc": "Over-ear, 30 h battery."},
+ {"id": 11, "name": "Phone Stand", "price": 14.00, "stock": 100, "desc": "Aluminium, adjustable angle."},
+ {"id": 12, "name": "Sneakers", "price": 75.00, "stock": 15, "desc": "Everyday canvas sneakers."}
+]
