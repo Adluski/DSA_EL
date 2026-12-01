@@ -82,7 +82,7 @@ static int parse_u64(const char **s, uint64_t *v)
  * Four rotating buffers let one printf show several times at once. */
 static const char *time_str(uint64_t t)
 {
-    static char buf[4][26];
+    static char buf[4][40];
     static int k;
     char *b = buf[k++ & 3];
     time_t tt = (time_t)t;

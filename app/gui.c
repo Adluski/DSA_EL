@@ -85,7 +85,7 @@ static Font font(const char *file, int size)
 #define RULE GetColor(0xD4DBCEFF)
 
 static Font regular, bold;
-static char status[120];
+static char status[1152];
 static void label(Font f, const char *s, int x, int y, int size, Color color)
 {
     DrawTextEx(f,s,(Vector2){x,y},size,0.3f,color);
