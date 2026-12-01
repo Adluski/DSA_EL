@@ -4,8 +4,8 @@
 #ifndef QUERY_H
 #define QUERY_H
 
-#include "../phase1/wavelet.h"
-#include "../phase2/pgm.h"
+#include "wavelet.h"
+#include "pgm.h"
 
 typedef struct {
     const uint64_t *ts;   /* timestamps, sorted; not owned */

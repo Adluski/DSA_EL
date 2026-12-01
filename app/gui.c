@@ -1,445 +1,353 @@
-/* gui.c - raylib + raygui window over the Phase 3 event index.
- * Same features as menu.c: type records, load a file, generate, show, count,
- * first-after. Times are seconds; values from 1973 on are shown as UTC dates. */
+/* Event Atlas desktop log explorer. */
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "raylib.h"
-#define RAYGUI_IMPLEMENTATION
-#include "raygui-4.0.h"
-#include "../phase3/query.h"
+#include "../index/query.h"
 #include "../common/gen.h"
 
 #define SIGMA 32
 #define EPS 16
 #define MAXN 10000000u
-#define LINES 33
 #define FONTS "/usr/share/fonts/truetype/dejavu/"
-
-/* colour theme (dark slate) */
-#define BG      GetColor(0x0F172AFF)
-#define CARD    GetColor(0x1E293BFF)
-#define EDGE    GetColor(0x334155FF)
-#define INK     GetColor(0xE2E8F0FF)
-#define MUTED   GetColor(0x94A3B8FF)
-#define CYAN    GetColor(0x22D3EEFF)
-#define COBALT    GetColor(0x3B82F6FF)
-#define IRIS  GetColor(0x8B5CF6FF)
-#define TEAL    GetColor(0x14B8A6FF)
-#define AMBER   GetColor(0xF59E0BFF)
-#define MINT   GetColor(0x22C55EFF)
-#define ROSE    GetColor(0xF43F5EFF)
-
 typedef struct { uint64_t t; uint8_t ty; } Rec;
 /* ts sorted, ty[i] = type of record i, n = 0 when nothing is loaded */
-typedef struct { uint64_t *ts; uint8_t *ty; size_t n; EventIndex ix; } Data;
-typedef struct { Rectangle r; const char *label; char text[512]; } Box;
-enum { REC, N, SEED, PATH, X, Y, A, B, NBOX };
-
-static struct { char s[100]; Color c; } out[LINES];   /* the output panel */
-static int nout;
-
-static void say(Color c, const char *fmt, ...)
-{
-    if (nout == LINES)
-        return;
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(out[nout].s, sizeof out[0].s, fmt, ap);
-    va_end(ap);
-    out[nout++].c = c;
-}
-
+typedef struct {
+    uint64_t *ts;
+    uint8_t *ty;
+    size_t n;
+    EventIndex ix;
+    uint64_t type_count[SIGMA];
+} Data;
 static int by_time(const void *a, const void *b)
 {
     uint64_t x = ((const Rec *)a)->t, y = ((const Rec *)b)->t;
     return (x > y) - (x < y);
 }
 
-/* Parse one unsigned number at *s and move *s past it. No sign allowed. */
-static int parse_u64(const char **s, uint64_t *v)
-{
-    char *end;
-    while (isspace((unsigned char)**s))
-        (*s)++;
-    if (!isdigit((unsigned char)**s))
-        return 0;
-    errno = 0;
-    *v = strtoull(*s, &end, 10);
-    *s = end;
-    return errno == 0;
-}
-
-/* The whole string is one number in lo..hi. */
-static int num(const char *str, uint64_t lo, uint64_t hi, uint64_t *v)
-{
-    const char *s = str;
-    return parse_u64(&s, v) && strspn(s, " \t") == strlen(s) && *v >= lo && *v <= hi;
-}
-
-/* A time at *s: plain seconds, hh:mm[:ss] (hours may go past 24), or a UTC
- * date yyyy-mm-dd, optionally followed by hh:mm[:ss]. */
-static int parse_time(const char **s, uint64_t *v)
-{
-    uint64_t h, m, sec = 0, mo, dd, days = 0;
-    if (!parse_u64(s, &h))
-        return 0;
-    if (**s == '-') {
-        if (!isdigit((unsigned char)*++*s) || !parse_u64(s, &mo) || **s != '-' ||
-            !isdigit((unsigned char)*++*s) || !parse_u64(s, &dd) ||
-            h < 1970 || h > 9999 || mo < 1 || mo > 12 || dd < 1 || dd > 31)
-            return 0;
-        /* days since 1970-01-01 (H. Hinnant's days_from_civil) */
-        uint64_t y = h - (mo <= 2), era = y / 400, yoe = y % 400;
-        days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 +
-               (153 * (mo > 2 ? mo - 3 : mo + 9) + 2) / 5 + dd - 1 - 719468;
-        const char *p = *s + strspn(*s, " \t");
-        if (!isdigit((unsigned char)*p) || p[strspn(p, "0123456789")] != ':') {
-            *v = days * 86400;   /* date only: midnight */
-            return 1;
-        }
-        *s = p;
-        parse_u64(s, &h);
-        if (h > 23)
-            return 0;
-    } else if (**s != ':') {
-        *v = h;   /* plain seconds */
-        return 1;
-    }
-    (*s)++;
-    if (!isdigit((unsigned char)**s) || !parse_u64(s, &m) || m > 59)
-        return 0;
-    if (**s == ':') {
-        (*s)++;
-        if (!isdigit((unsigned char)**s) || !parse_u64(s, &sec) || sec > 59)
-            return 0;
-    }
-    if (h > 1000000000)
-        return 0;
-    *v = days * 86400 + h * 3600 + m * 60 + sec;
-    return 1;
-}
-
-/* The whole string is one time >= lo. */
-static int time_box(const char *str, uint64_t lo, uint64_t *v)
-{
-    const char *s = str;
-    return parse_time(&s, v) && strspn(s, " \t") == strlen(s) && *v >= lo;
-}
-
-/* Seconds shown as a clock: a UTC date-time for real timestamps (from 1973
- * on), else hh:mm:ss with "day N" in front after the first day.
- * Four rotating buffers, so one say() can show several times. */
 static const char *clock_str(uint64_t t)
 {
     static char buf[4][48];
     static int k;
     char *b = buf[k++ & 3];
-    uint64_t day = t / 86400, r = t % 86400;
-    time_t tt = (time_t)t;
-    struct tm *g = t >= 100000000 ? gmtime(&tt) : NULL;
-    if (g)
-        strftime(b, sizeof buf[0], "%Y-%m-%d %H:%M:%S", g);
-    else if (day)
-        snprintf(b, sizeof buf[0], "day %" PRIu64 " %02" PRIu64 ":%02" PRIu64 ":%02" PRIu64,
-                 day + 1, r / 3600, r / 60 % 60, r % 60);
-    else
-        snprintf(b, sizeof buf[0], "%02" PRIu64 ":%02" PRIu64 ":%02" PRIu64, r / 3600, r / 60 % 60, r % 60);
+    snprintf(b, sizeof buf[0], "%02u:%02u", (unsigned)(t/3600%24), (unsigned)(t/60%60));
     return b;
 }
 
-/* Drop the old records and index; make room for n new ones (n >= 1).
- * Returns 0 if out of memory (then nothing is loaded). */
-static int reset(Data *d, size_t n)
+/* DejaVu on Linux, Arial/Courier on macOS, raylib's default as a last resort. */
+#ifdef __APPLE__
+static const char *font_path(const char *file)
 {
-    if (d->n)
-        ev_free(&d->ix);
-    free(d->ts);
-    free(d->ty);
-    *d = (Data){.ts = malloc(n * sizeof *d->ts), .ty = malloc(n)};
-    if (d->ts && d->ty)
-        return (int)(d->n = n);
-    say(ROSE, "Out of memory.");
-    return 0;
+    if (!strcmp(file, "DejaVuSans.ttf"))
+        return "/System/Library/Fonts/Supplemental/Arial Unicode.ttf";
+    if (!strcmp(file, "DejaVuSans-Bold.ttf"))
+        return "/System/Library/Fonts/Supplemental/Arial Bold.ttf";
+    if (!strcmp(file, "DejaVuSansMono.ttf"))
+        return "/System/Library/Fonts/Supplemental/Courier New.ttf";
+    return NULL;
 }
+#endif
 
-/* Load n parsed records (sorted here by time); bad = entries that were skipped. */
-static void load_recs(Data *d, Rec *r, size_t n, size_t bad)
-{
-    if (bad)
-        say(AMBER, "Skipped %zu bad entries (need: time type, type 0..31).", bad);
-    if (!n) {
-        say(ROSE, "No valid events found; old data kept.");
-    } else if (reset(d, n)) {
-        qsort(r, n, sizeof *r, by_time);
-        for (size_t i = 0; i < n; i++)
-            d->ts[i] = r[i].t, d->ty[i] = r[i].ty;
-    }
-}
-
-/* A smooth TrueType font, or raylib's built-in one if the file is missing. */
 static Font font(const char *file, int size)
 {
-    Font f = LoadFontEx(TextFormat(FONTS "%s", file), size, NULL, 0);
+    Font f = {0};
+#ifdef __APPLE__
+    const char *path = font_path(file);
+    if (path)
+        f = LoadFontEx(path, size, NULL, 0);
+#else
+    const char *paths[] = {
+        TextFormat(FONTS "%s", file),
+        TextFormat("vendor/fonts/%s", file),
+    };
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
+        f = LoadFontEx(paths[i], size, NULL, 0);
+        if (IsFontValid(f))
+            break;
+    }
+#endif
     if (!IsFontValid(f))
         return GetFontDefault();
     SetTextureFilter(f.texture, TEXTURE_FILTER_BILINEAR);
     return f;
 }
 
-/* A button filled with one accent colour. */
-static int button(Rectangle r, const char *text, Color c)
+#define PAPER GetColor(0xF6F4EDFF)
+#define INK GetColor(0x193B35FF)
+#define MUTED GetColor(0x526C63FF)
+#define ACCENT GetColor(0xCAE97DFF)
+#define RULE GetColor(0xD4DBCEFF)
+
+static Font regular, bold;
+static char status[120];
+static void label(Font f, const char *s, int x, int y, int size, Color color)
 {
-    GuiSetStyle(BUTTON, BASE_COLOR_NORMAL, ColorToInt(c));
-    GuiSetStyle(BUTTON, BASE_COLOR_FOCUSED, ColorToInt(ColorBrightness(c, 0.2f)));
-    GuiSetStyle(BUTTON, BASE_COLOR_PRESSED, ColorToInt(ColorBrightness(c, -0.25f)));
-    GuiSetStyle(BUTTON, BORDER_COLOR_NORMAL, ColorToInt(c));
-    GuiSetStyle(BUTTON, BORDER_COLOR_FOCUSED, ColorToInt(WHITE));
-    GuiSetStyle(BUTTON, BORDER_COLOR_PRESSED, ColorToInt(WHITE));
-    return GuiButton(r, text);
+    DrawTextEx(f,s,(Vector2){x,y},size,0.3f,color);
 }
 
-/* A rounded card: numbered title in an accent colour, then help lines
- * (separated by \n) saying what its buttons do. */
-static void card(Font bold, Font ui, Rectangle r, const char *title, const char *help, Color c)
+static bool button(int x,int y,int w,const char *s,bool active)
 {
-    char tmp[512];
-    DrawRectangleRounded(r, 0.03f, 8, CARD);
-    DrawRectangleRoundedLinesEx(r, 0.03f, 8, 1.0f, EDGE);
-    DrawRectangle((int)r.x, (int)r.y + 14, 4, 22, c);
-    DrawTextEx(bold, title, (Vector2){r.x + 16, r.y + 12}, 20, 1, c);
-    snprintf(tmp, sizeof tmp, "%s", help);
-    float y = r.y + 42;
-    for (char *line = strtok(tmp, "\n"); line; line = strtok(NULL, "\n"), y += 20)
-        DrawTextEx(ui, line, (Vector2){r.x + 16, y}, 15, 0, INK);
+    Rectangle r = {x,y,w,34};
+    bool over = CheckCollisionPointRec(GetMousePosition(),r);
+    DrawRectangleRounded(r,0.35f,8,active ? INK : over ? ACCENT : GetColor(0xE5E9DEFF));
+    label(regular,s,x+12,y+8,16,active ? WHITE : INK);
+    return over && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+/* Manual fields use one 24-hour clock. File imports also accept Unix seconds. */
+static bool parse_clock(const char **cursor,uint64_t *value)
+{
+    const char *p=*cursor;
+    if (strlen(p)<5 || p[2]!=':' || !isdigit((unsigned char)p[0]) ||
+        !isdigit((unsigned char)p[1]) || !isdigit((unsigned char)p[3]) ||
+        !isdigit((unsigned char)p[4])) return false;
+    unsigned h=(p[0]-'0')*10+p[1]-'0', m=(p[3]-'0')*10+p[4]-'0';
+    if (h>=24 || m>=60) return false;
+    *value=h*3600+m*60;
+    *cursor=p+5;
+    return true;
+}
+
+static bool integer(const char *s,uint64_t max,uint64_t *value)
+{
+    if (!*s || s[strspn(s,"0123456789")]) return false;
+    errno=0;
+    *value=strtoull(s,NULL,10);
+    return !errno && *value<=max;
+}
+
+static void field(int x,int y,int w,const char *caption,char buf[512],int id,int focus)
+{
+    label(regular,caption,x,y,16,MUTED);
+    Rectangle box={x,y+22,w,36};
+    DrawRectangleRec(box,WHITE);
+    DrawRectangleLinesEx(box,focus==id ? 2 : 1,focus==id ? INK : RULE);
+    if (focus==id) {
+        size_t n=strlen(buf);
+        if ((IsKeyPressed(KEY_BACKSPACE)||IsKeyPressedRepeat(KEY_BACKSPACE)) && n) buf[--n]=0;
+        for (int c;(c=GetCharPressed());) {
+            if (c>=32 && c<127 && n<511) { buf[n++]=(char)c; buf[n]=0; }
+        }
+    }
+    const char *visible=buf;
+    while (*visible && MeasureTextEx(regular,visible,17,0.3f).x>w-22) visible++;
+    label(regular,TextFormat("%s%s",visible,focus==id?"|":""),x+8,y+30,17,INK);
+}
+
+static bool dataset(Data *d, const char *path, unsigned seed, size_t generated, const char *manual)
+{
+    Rec *records = NULL;
+    size_t n = 0, cap = 0;
+    if (manual) {
+        char copy[512];
+        snprintf(copy,sizeof copy,"%s",manual);
+        records=malloc(sizeof *records * (strlen(copy)+1));
+        if (!records) return false;
+        for (char *entry=strtok(copy,",;"); entry; entry=strtok(NULL,",;")) {
+            const char *p=entry+strspn(entry," \t");
+            uint64_t t,type;
+            if (!parse_clock(&p,&t) || !isspace((unsigned char)*p)) goto invalid;
+            p+=strspn(p," \t");
+            char *end=entry+strlen(entry);
+            while (end>p && isspace((unsigned char)end[-1])) *--end=0;
+            if (!integer(p,SIGMA-1,&type)) goto invalid;
+            records[n++]=(Rec){t,(uint8_t)type};
+        }
+        if (!n) goto invalid;
+        qsort(records,n,sizeof *records,by_time);
+    } else if (path) {
+        FILE *file = fopen(path,"r");
+        if (!file) { snprintf(status,sizeof status,"Could not open the log file."); return false; }
+        char line[256];
+        bool valid = true;
+        while (fgets(line,sizeof line,file)) {
+            char *p = line + strspn(line," \t\r\n");
+            if (!*p || *p=='#') continue;
+            uint64_t t;
+            unsigned type;
+            char extra;
+            const char *after=p;
+            bool clock=parse_clock(&after,&t);
+            if (clock ? (!isspace((unsigned char)*after) || sscanf(after,"%u %c",&type,&extra)!=1 || type>=SIGMA || n==MAXN) :
+                (!isdigit((unsigned char)*p) || sscanf(p,"%" SCNu64 " %u %c",&t,&type,&extra)!=2 || type>=SIGMA || n==MAXN)) {
+                valid=false; break;
+            }
+            if (n==cap) {
+                cap=cap ? cap*2 : 1024;
+                Rec *grown=realloc(records,cap*sizeof *records);
+                if (!grown) { valid=false; break; }
+                records=grown;
+            }
+            records[n++]=(Rec){t,type};
+        }
+        valid=valid && !ferror(file) && n>0;
+        fclose(file);
+        if (!valid) { free(records); snprintf(status,sizeof status,"Import failed. Use timestamp and type (0-31) on each line."); return false; }
+        qsort(records,n,sizeof *records,by_time);
+    } else n=generated;
+    Data next={.n=n,.ts=malloc(n*sizeof *next.ts),.ty=malloc(n)};
+    if (!next.ts || !next.ty) {
+        free(records); free(next.ts); free(next.ty);
+        snprintf(status,sizeof status,"Insufficient memory to open dataset.");
+        return false;
+    }
+    if (records) {
+        for (size_t i=0;i<n;i++) { next.ts[i]=records[i].t; next.ty[i]=records[i].ty; }
+        free(records);
+    } else gen_events(n,seed,next.ty,next.ts);
+    next.ix=ev_build(next.ts,next.ty,n,SIGMA,EPS);
+    if (d->n) ev_free(&d->ix);
+    free(d->ts); free(d->ty);
+    *d=next;
+    status[0]=0;
+    return true;
+invalid:
+    free(records);
+    snprintf(status,sizeof status,"Enter events as HH:MM type, separated by commas. Types range from 0 to 31.");
+    return false;
 }
 
 int main(void)
 {
-    Box bx[NBOX] = {
-        [REC] = {{40, 232, 528, 36}, "Your events as  hh:mm type,  separated by commas", "09:30 3, 08:15 1, 09:00 3, 08:45 2, 10:10 5"},
-        [N] = {{40, 354, 170, 36}, "How many events", "100000"},
-        [SEED] = {{220, 354, 150, 36}, "Random seed", "42"},
-        [PATH] = {{40, 430, 380, 36}, "Or a file with one  time type  per line", "../data/loghub/bgl_records.txt"},
-        [X] = {{40, 778, 255, 36}, "From type (0-31)", "1"},
-        [Y] = {{313, 778, 255, 36}, "To type (0-31)", "3"},
-        [A] = {{40, 854, 255, 36}, "Start time", "08:30"},
-        [B] = {{313, 854, 255, 36}, "End time", "10:00"},
-    };
-    Data d = {0};
-    int edit = -1;
-    uint64_t x, y, a, b, v;
-
-    SetTraceLogLevel(LOG_WARNING);
-    SetConfigFlags(FLAG_MSAA_4X_HINT);
-    InitWindow(1280, 960, "Event log queries: PGM-index + wavelet tree");
-    SetExitKey(KEY_NULL);   /* Esc must not close the window mid-demo */
+    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_HIGHDPI);
+    InitWindow(1000,690,"Event Atlas | Log explorer");
     SetTargetFPS(60);
-    Font ui = font("DejaVuSans.ttf", 18), bold = font("DejaVuSans-Bold.ttf", 32),
-         mono = font("DejaVuSansMono.ttf", 17),
-         small = font("DejaVuSans.ttf", 15);
-    GuiSetFont(ui);
-    GuiSetStyle(DEFAULT, TEXT_SIZE, 18);
-    GuiSetStyle(DEFAULT, TEXT_SPACING, 0);
-    GuiSetStyle(DEFAULT, BORDER_WIDTH, 1);
-    GuiSetStyle(DEFAULT, BACKGROUND_COLOR, ColorToInt(BG));
-    GuiSetStyle(DEFAULT, BASE_COLOR_NORMAL, ColorToInt(BG));
-    GuiSetStyle(DEFAULT, BASE_COLOR_FOCUSED, ColorToInt(BG));
-    GuiSetStyle(DEFAULT, BASE_COLOR_PRESSED, ColorToInt(GetColor(0x0B1222FF)));
-    GuiSetStyle(DEFAULT, BORDER_COLOR_NORMAL, ColorToInt(EDGE));
-    GuiSetStyle(DEFAULT, BORDER_COLOR_FOCUSED, ColorToInt(CYAN));
-    GuiSetStyle(DEFAULT, BORDER_COLOR_PRESSED, ColorToInt(CYAN));
-    GuiSetStyle(DEFAULT, TEXT_COLOR_NORMAL, ColorToInt(INK));
-    GuiSetStyle(DEFAULT, TEXT_COLOR_FOCUSED, ColorToInt(WHITE));
-    GuiSetStyle(DEFAULT, TEXT_COLOR_PRESSED, ColorToInt(WHITE));
-    GuiSetStyle(LABEL, TEXT_COLOR_NORMAL, ColorToInt(MUTED));
-    GuiSetStyle(TEXTBOX, TEXT_PADDING, 10);
-    say(MUTED, "Start with step 1: load your events or generate some.");
-
-    while (!WindowShouldClose()) {
-        BeginDrawing();
-        ClearBackground(BG);
-
-        /* header: gradient bar, title, records-loaded chip */
-        DrawRectangleGradientH(0, 0, GetScreenWidth(), 84, GetColor(0x1D4ED8FF), GetColor(0x0E7490FF));
-        DrawTextEx(bold, "Event Log Queries", (Vector2){28, 12}, 32, 1, WHITE);
-        DrawTextEx(ui, "PGM-index finds the time range, wavelet tree counts the types",
-                   (Vector2){30, 52}, 18, 0, GetColor(0xBFDBFEFF));
-        const char *chip = TextFormat("%zu events loaded", d.n);
-        float cw = MeasureTextEx(ui, chip, 18, 0).x + 32;
-        Rectangle cr = {GetScreenWidth() - cw - 24, 24, cw, 36};
-        DrawRectangleRounded(cr, 1.0f, 12, Fade(BLACK, 0.3f));
-        DrawCircle((int)cr.x + 16, (int)cr.y + 18, 5, d.n ? MINT : AMBER);
-        DrawTextEx(ui, chip, (Vector2){cr.x + 26, cr.y + 8}, 18, 0, WHITE);
-
-        card(bold, small, (Rectangle){24, 100, 560, 384}, "1  Get some events",
-             "Load my events: uses the events you typed in the box below.\n"
-             "Generate: makes a random event log with bursts of activity.\n"
-             "Load file: reads a file of real events, e.g. the Loghub BGL log.", COBALT);
-        card(bold, small, (Rectangle){24, 500, 560, 116}, "2  Look at them",
-             "Show events: lists the first 30 events, oldest first.", TEAL);
-        card(bold, small, (Rectangle){24, 632, 560, 316}, "3  Ask a question",
-             "Count events: how many events of these types are in the time window.\n"
-             "Find first event: earliest event of the From type at or after Start time.\n"
-             "Times: hh:mm, hh:mm:ss, or a UTC date like 2005-07-01 08:00.", IRIS);
-        card(bold, small, (Rectangle){604, 100, 652, 848}, "Answer", "", CYAN);
-        DrawTextEx(small, "Tip: click a box to type in it; click again or press Enter when done.",
-                   (Vector2){624, 918}, 15, 0, MUTED);
-
-        for (int i = 0; i < NBOX; i++) {
-            GuiLabel((Rectangle){bx[i].r.x, bx[i].r.y - 24, bx[i].r.width + 40, 22}, bx[i].label);
-            if (GuiTextBox(bx[i].r, bx[i].text, sizeof bx[i].text, edit == i))
-                edit = edit == i ? -1 : i;
-        }
-        int load = button((Rectangle){40, 276, 528, 38}, "Load my events", COBALT);
-        int gen = button((Rectangle){380, 354, 188, 36}, "Generate", GetColor(0x6366F1FF));
-        int loadf = button((Rectangle){430, 430, 138, 36}, "Load file", GetColor(0x0EA5E9FF));
-        int show = button((Rectangle){40, 566, 528, 38}, "Show events", TEAL);
-        int cnt = button((Rectangle){40, 904, 255, 38}, "Count events", IRIS);
-        int first = button((Rectangle){313, 904, 255, 38}, "Find first event", GetColor(0xD946EFFF));
-
-        for (int i = 0; i < nout; i++) {
-            Vector2 p = {624, 144 + 19.0f * i};
-            int ok = !strcmp(out[i].s, "match"), bad = !strcmp(out[i].s, "MISMATCH");
-            if (ok || bad) {   /* result badge */
-                const char *t = ok ? "MATCH" : "MISMATCH";
-                float tw = MeasureTextEx(bold, t, 20, 1).x;
-                DrawRectangleRounded((Rectangle){p.x, p.y + 2, tw + 40, 32}, 1.0f, 12, ok ? MINT : ROSE);
-                DrawTextEx(bold, t, (Vector2){p.x + 20, p.y + 7}, 20, 1, BG);
-            } else {
-                DrawTextEx(mono, out[i].s, p, 17, 0, out[i].c);
-            }
-        }
-        EndDrawing();
-
-        if (load || loadf || gen || show || cnt || first)
-            nout = 0;
-        if ((show || cnt || first) && !d.n) {
-            say(AMBER, "No events yet: use step 1 first.");
-        } else if (load) {
-            char tmp[sizeof bx[REC].text];
-            size_t n = 0, bad = 0;
-            strcpy(tmp, bx[REC].text);
-            Rec *r = malloc((strlen(tmp) + 1) * sizeof *r);   /* more than enough */
-            for (char *p = strtok(tmp, ",;"); r && p; p = strtok(NULL, ",;")) {
-                const char *s = p;
-                uint64_t t, ty;
-                if (parse_time(&s, &t) && parse_u64(&s, &ty) && ty < SIGMA && strspn(s, " \t") == strlen(s))
-                    r[n++] = (Rec){t, (uint8_t)ty};
-                else if (p[strspn(p, " \t")])
-                    bad++;
-            }
-            load_recs(&d, r, n, bad);
-            free(r);
-        } else if (loadf) {
-            FILE *f = fopen(bx[PATH].text, "r");
-            char line[256];
-            size_t n = 0, cap = 0, bad = 0;
-            Rec *r = NULL;
-            if (!f)
-                say(ROSE, "Cannot open file: %s", bx[PATH].text);
-            while (f && n < MAXN && fgets(line, sizeof line, f)) {
-                const char *s = line + strspn(line, " \t\r\n");
-                uint64_t t, ty;
-                if (!*s || *s == '#')   /* blank line or comment */
-                    continue;
-                if (!parse_time(&s, &t) || !parse_u64(&s, &ty) || ty >= SIGMA || s[strspn(s, " \t\r\n")]) {
-                    bad++;
-                    continue;
-                }
-                if (n == cap) {
-                    Rec *g = realloc(r, (cap = cap ? 2 * cap : 1024) * sizeof *r);
-                    if (!g)
-                        break;
-                    r = g;
-                }
-                r[n++] = (Rec){t, (uint8_t)ty};
-            }
-            if (f) {
-                fclose(f);
-                load_recs(&d, r, n, bad);
-            }
-            free(r);
-        } else if (gen) {
-            if (!num(bx[N].text, 1, MAXN, &v) || !num(bx[SEED].text, 0, UINT64_MAX, &a))
-                say(ROSE, "How many events: 1 to %u.  Random seed: a whole number.", MAXN);
-            else if (reset(&d, v))
-                gen_events(v, a, d.ty, d.ts);
-        } else if (show) {
-            say(CYAN, "%5s  %19s  %5s", "#", "time", "type");
-            for (size_t i = 0; i < d.n && i < 30; i++)
-                say(i % 2 ? MUTED : INK, "%5zu  %19s  %5d", i, clock_str(d.ts[i]), d.ty[i]);
-            if (d.n > 30)
-                say(MUTED, "   ... %zu more", d.n - 30);
-        } else if (cnt) {
-            if (!num(bx[X].text, 0, SIGMA - 1, &x) || !num(bx[Y].text, x, SIGMA - 1, &y) ||
-                !time_box(bx[A].text, 0, &a) || !time_box(bx[B].text, a, &b)) {
-                say(ROSE, "Please check the numbers:");
-                say(ROSE, "  From type and To type: 0 to 31, From <= To");
-                say(ROSE, "  Start time <= End time (hh:mm or yyyy-mm-dd hh:mm)");
-            } else {
-                size_t l, r, brute = 0;
-                ev_range(&d.ix, a, b, &l, &r);
-                size_t wt = wt_range_count(d.ix.wt, (int)x, (int)y, l, r);
-                for (size_t i = 0; i < d.n; i++)
-                    brute += d.ts[i] >= a && d.ts[i] <= b && d.ty[i] >= x && d.ty[i] <= y;
-                say(CYAN, "Count events with type %" PRIu64 " to %" PRIu64, x, y);
-                say(CYAN, "  from  %s", clock_str(a));
-                say(CYAN, "  to    %s   (both included)", clock_str(b));
-                say(MUTED, " ");
-                say(INK, "PGM-index: the events in this time window are at");
-                if (l < r)
-                    say(INK, "           positions %zu to %zu", l, r - 1);
-                else
-                    say(AMBER, "           no positions: the window is empty");
-                say(MUTED, " ");
-                if (brute)
-                    say(CYAN, "Matching events:");
-                else if (l < r)
-                    say(AMBER, "No event of these types in this time window.");
-                if (brute)
-                    say(CYAN, "%5s  %19s  %5s", "#", "time", "type");
-                size_t shown = 0;   /* list only the events that were counted */
-                for (size_t i = l; i < r && shown < 14; i++)
-                    if (d.ty[i] >= x && d.ty[i] <= y) {
-                        say(MINT, "%5zu  %19s  %5d", i, clock_str(d.ts[i]), d.ty[i]);
-                        shown++;
-                    }
-                if (brute > shown)
-                    say(MUTED, "   ... %zu more matching events", brute - shown);
-                say(MUTED, " ");
-                say(IRIS, "wavelet tree  answer = %zu", wt);
-                say(AMBER, "brute force   answer = %zu", brute);
-                say(MUTED, " ");
-                say(INK, "%s", wt == brute ? "match" : "MISMATCH");
-            }
-        } else if (first) {
-            if (!num(bx[X].text, 0, SIGMA - 1, &x) || !time_box(bx[A].text, 0, &a))
-                say(ROSE, "Please check: From type 0 to 31, Start time as hh:mm or a date.");
-            else if (first_after(&d.ix, (int)x, a, &v))
-                say(MINT, "Earliest type %" PRIu64 " event at or after %s", x, clock_str(a)),
-                say(MINT, "  is at  %s", clock_str(v));
-            else
-                say(AMBER, "No type %" PRIu64 " event at or after %s.", x, clock_str(a));
-        }
-        if (d.n && !d.ix.wt) {   /* reset() cleared the index: build it for the new records */
-            d.ix = ev_build(d.ts, d.ty, d.n, SIGMA, EPS);
-            say(MINT, "Loaded %zu records, index built (PGM eps=%d + wavelet tree).", d.n, EPS);
-        }
+    regular=font("DejaVuSans.ttf",36);
+    bold=font("DejaVuSans-Bold.ttf",48);
+    const char *sample=FileExists("data/loghub/bgl_records.txt") ? "data/loghub/bgl_records.txt" : "../data/loghub/bgl_records.txt";
+    Data d={0};
+    int source=0, window=0, selected=0;
+    unsigned seed=42;
+    if (!dataset(&d,sample,seed,8000,NULL)) {
+        source=1;
+        if (!dataset(&d,NULL,seed,8000,NULL)) { CloseWindow(); return 1; }
     }
-    UnloadFont(ui);
-    UnloadFont(bold);
-    UnloadFont(mono);
-    UnloadFont(small);
+    bool workspace=false;
+    int focus=-1;
+    size_t page=0;
+    char values[9][512]={"09:30 3, 08:15 1, 09:00 3","8000","42","../data/loghub/bgl_records.txt","1","00:00","23:59","0","31"};
+    while (!WindowShouldClose()) {
+        if (IsFileDropped()) {
+            FilePathList files=LoadDroppedFiles();
+            if (files.count && dataset(&d,files.paths[0],seed,8000,NULL)) { source=2; page=0; }
+            UnloadDroppedFiles(files);
+        }
+        BeginDrawing();
+        ClearBackground(PAPER);
+        DrawRectangle(0,0,1000,62,INK);
+        for (int i=0;i<4;i++) DrawRectangle(30+i*7,35-i*4,4,10+i*4,ACCENT);
+        label(bold,"Event Atlas",72,17,26,WHITE);
+        label(regular,"Machine log explorer",800,22,16,ACCENT);
+        if (button(417,14,110,"Overview",!workspace)) workspace=false;
+        if (button(538,14,160,"Data & queries",workspace)) workspace=true;
+        if (workspace) {
+            label(bold,"Data & queries",30,80,34,INK);
+            const char *titles[]={"Manual log  /  HH:MM type, separated by commas","Event count","Seed","Log file path","Log day (1 = first UTC day)","Start (HH:MM)","End (HH:MM)","From type","To type"};
+            const int xs[]={30,30,162,30,30,30,166,299,427}, ys[]={132,205,205,278,355,428,428,428,428};
+            const int widths[]={515,120,120,515,170,124,124,116,118};
+            if (IsKeyPressed(KEY_TAB)) focus=(focus+1)%9;
+            for (int i=0;i<9;i++) {
+                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+                    CheckCollisionPointRec(GetMousePosition(),(Rectangle){xs[i],ys[i]+22,widths[i],36})) focus=i;
+                field(xs[i],ys[i],widths[i],titles[i],values[i],i,focus);
+            }
+            if (button(555,155,140,"Load my events",true) && dataset(&d,NULL,0,0,values[0])) { source=3; page=0; }
+            if (button(304,228,145,"Generate",false)) {
+                uint64_t n,k;
+                if (!integer(values[1],MAXN,&n) || !n || !integer(values[2],UINT32_MAX,&k))
+                    snprintf(status,sizeof status,"Enter 1 to %u events and an unsigned 32-bit seed.",MAXN);
+                else if (dataset(&d,NULL,(unsigned)k,n,NULL)) { source=1; page=0; }
+            }
+            if (button(555,301,140,"Load file",false) && dataset(&d,values[3],0,0,NULL)) { source=2; page=0; }
+            label(regular,TextFormat("%zu events loaded",d.n),232,391,17,MUTED);
+            bool count=button(30,511,145,"Count events",true);
+            bool find=button(189,511,160,"Find first event",false);
+            if (count || find) {
+                uint64_t day,a,b,x,y;
+                const char *start=values[5], *end=values[6];
+                uint64_t firstday=d.ts[0]/86400, lastday=d.ts[d.n-1]/86400;
+                if (!integer(values[4],lastday-firstday+1,&day) || !day)
+                    snprintf(status,sizeof status,"Choose a log day from 1 to %" PRIu64 ".",lastday-firstday+1);
+                else if (!parse_clock(&start,&a) || *start || !integer(values[7],31,&x) ||
+                    (count && (!parse_clock(&end,&b) || *end || a>b || !integer(values[8],31,&y) || x>y)))
+                    snprintf(status,sizeof status,"Use HH:MM (00:00-23:59) and ordered time and type ranges (0-31).");
+                else {
+                    uint64_t base=(firstday+(day-1))*86400, t;
+                    if (a>UINT64_MAX-base) snprintf(status,sizeof status,"No events in that window.");
+                    else if (count) {
+                        uint64_t until=b+59>UINT64_MAX-base ? UINT64_MAX : base+b+59;
+                        size_t hits=count_types_in_time(&d.ix,x,y,base+a,until);
+                        size_t scanned=0;
+                        for (size_t i=0;i<d.n;i++)
+                            scanned+=d.ts[i]>=base+a && d.ts[i]<=until && d.ty[i]>=x && d.ty[i]<=y;
+                        snprintf(status,sizeof status,"Day %" PRIu64 "   %s to %s   /   Index: %zu   /   Scan: %zu",day,values[5],values[6],hits,scanned);
+                    } else if (first_after(&d.ix,x,base+a,&t))
+                        snprintf(status,sizeof status,"First type %" PRIu64 " event: day %" PRIu64 ", %s.",x,t/86400-firstday+1,clock_str(t));
+                    else snprintf(status,sizeof status,"No matching event at or after that time.");
+                }
+            }
+            label(bold,"Event records",718,134,24,INK);
+            label(regular,"Day       Time       Type",718,178,17,MUTED);
+            for (size_t i=page;i<d.n && i<page+12;i++)
+                label(regular,TextFormat("%llu",(unsigned long long)(d.ts[i]/86400-d.ts[0]/86400+1)),718,212+(i-page)*23,16,INK),
+                label(regular,clock_str(d.ts[i]),797,212+(i-page)*23,16,INK),
+                label(regular,TextFormat("%u",d.ty[i]),889,212+(i-page)*23,16,INK);
+            if (button(718,510,94,"Previous",false) && page>=12) page-=12;
+            if (button(824,510,82,"Next",false) && page+12<d.n) page+=12;
+            label(regular,status,30,604,17,INK);
+            EndDrawing();
+            continue;
+        }
+        label(bold,"Event overview",30,81,42,INK);
+        const char *sources[]={"Loghub / BGL sample","Generated event stream","Imported log file","Manually entered log"};
+        label(regular,sources[source],32,137,18,MUTED);
+        if (button(704,100,116,"BGL sample",source==0) && dataset(&d,sample,seed,8000,NULL)) { source=0; page=0; }
+        if (button(830,100,140,"Generate log",false) && dataset(&d,NULL,++seed,8000,NULL)) { source=1; page=0; }
+        const char *windows[]={"Full log","Last hour","Last day"};
+        for (int i=0;i<3;i++)
+            if (button(30+i*103,180,95,windows[i],window==i)) window=i;
+        uint64_t end=d.ts[d.n-1], span=window==1 ? 3600 : 86400;
+        uint64_t start=window && end>span ? end-span : 0;
+        if (start<d.ts[0]) start=d.ts[0];
+        size_t counts[SIGMA], peak=1,total=0,active=0;
+        for (int i=0;i<SIGMA;i++) {
+            counts[i]=count_in_time(&d.ix,i,start,end);
+            if (counts[i]>peak) peak=counts[i];
+            total+=counts[i];
+            active+=counts[i]>0;
+        }
+        DrawRectangleRounded((Rectangle){30,236,940,293},0.07f,8,WHITE);
+        label(bold,"Events by type",52,254,25,INK);
+        label(regular,TextFormat("%zu events   /   %zu active types",total,active),52,290,16,MUTED);
+        label(regular,TextFormat("Peak: %zu",peak),842,264,16,MUTED);
+        for (int i=0;i<4;i++) DrawLine(55,330+i*50,947,330+i*50,RULE);
+        for (int i=0;i<SIGMA;i++) {
+            int x=55+i*28;
+            bool hover=CheckCollisionPointRec(GetMousePosition(),(Rectangle){x,326,28,180});
+            if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) selected=i;
+            int h=(int)(150.0*counts[i]/peak);
+            DrawRectangle(x+3,480-h,19,h,selected==i ? GetColor(0xD66C43FF) : hover ? MUTED : INK);
+            if (i%4==0 || i==selected) label(regular,TextFormat("%02d",i),x+2,486,14,MUTED);
+        }
+        DrawRectangleRounded((Rectangle){30,545,940,85},0.16f,8,INK);
+        label(regular,"Selected event type",52,558,15,ACCENT);
+        label(bold,TextFormat("Type %02d",selected),52,582,28,WHITE);
+        label(regular,"Occurrences in window",308,558,15,ACCENT);
+        label(bold,TextFormat("%zu",counts[selected]),308,582,28,WHITE);
+        uint64_t first;
+        bool found=first_after(&d.ix,selected,start,&first);
+        label(regular,"First occurrence in window",580,558,15,ACCENT);
+        label(bold,found ? clock_str(first) : "No events",580,585,21,WHITE);
+        label(regular,status[0] ? status : "Select a bar to inspect an event type.   /   Drop a log file to open it.",32,650,16,MUTED);
+        EndDrawing();
+    }
+    ev_free(&d.ix); free(d.ts); free(d.ty);
     CloseWindow();
-    if (d.n)
-        ev_free(&d.ix);
-    free(d.ts);
-    free(d.ty);
     return 0;
 }

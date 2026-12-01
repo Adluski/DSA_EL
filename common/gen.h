@@ -1,5 +1,5 @@
 /* gen.h - shared generator for simulated machine event logs.
- * Used by phase1 (event types) and phase2 (timestamps). */
+ * Used by the wavelet tree and timestamp index. */
 #ifndef GEN_H
 #define GEN_H
 

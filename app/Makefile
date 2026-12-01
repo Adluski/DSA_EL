@@ -1,9 +1,20 @@
-# Text menu over the Phase 3 index. Outputs go in build/.
+# Text menu over the combined index. Outputs go in build/.
 CC = gcc
 CFLAGS = -std=c11 -Wall -Wextra
-HEADERS = ../phase3/query.h ../phase1/wavelet.h ../phase2/pgm.h ../common/gen.h
+HEADERS = ../index/query.h ../index/wavelet.h ../index/pgm.h ../common/gen.h
 
-.PHONY: menu gui clean
+# GUI: raylib is installed by Homebrew on macOS, vendored on Linux.
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+RL_CFLAGS := $(shell pkg-config --cflags raylib)
+RL_LIBS := $(shell pkg-config --libs raylib)
+else
+RL = vendor/raylib-5.5_linux_amd64
+RL_CFLAGS := -isystem vendor -isystem $(RL)/include
+RL_LIBS := $(RL)/lib/libraylib.a -lGL -lm -lpthread -ldl -lrt -lX11
+endif
+
+.PHONY: menu gui gui-setup clean
 
 menu: build/menu
 	./build/menu
@@ -11,15 +22,14 @@ menu: build/menu
 build/menu: menu.c $(HEADERS) | build
 	$(CC) $(CFLAGS) -O2 -o $@ menu.c -lm
 
-# raylib window version. Needs app/vendor/ (raylib 5.5 Linux release + raygui 4.0
-# raygui-4.0.h), downloaded with curl; not in git. -isystem hides vendor warnings.
-RL = vendor/raylib-5.5_linux_amd64
+gui-setup:
+	@echo "The GUI uses raylib directly."
+
 gui: build/gui
 	./build/gui
 
 build/gui: gui.c $(HEADERS) | build
-	$(CC) $(CFLAGS) -O2 -isystem vendor -isystem $(RL)/include -o $@ gui.c \
-		$(RL)/lib/libraylib.a -lGL -lm -lpthread -ldl -lrt -lX11
+	$(CC) $(CFLAGS) -O2 $(RL_CFLAGS) -isystem vendor -o $@ gui.c $(RL_LIBS)
 
 build:
 	mkdir -p build
