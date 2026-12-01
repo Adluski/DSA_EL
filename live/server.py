@@ -29,11 +29,17 @@ lib.li_append.argtypes = [ctypes.c_uint64, ctypes.c_int]
 lib.li_count.argtypes = lib.li_count_brute.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64]
 lib.li_count.restype = lib.li_count_brute.restype = lib.li_size.restype = ctypes.c_uint64
 lib.li_last_rebuild_ms.restype = ctypes.c_double
+lib.li_preload.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64]
+lib.li_count_ns.argtypes = lib.li_count_brute_ns.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                                             ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
+lib.li_count_ns.restype = lib.li_count_brute_ns.restype = ctypes.c_uint64
 lib.li_init()
 
 # --- logging: the only place records enter the index ---------------------
 li_lock = threading.Lock()          # guards every C call and the log file
-START_NS = time.monotonic_ns()
+START_NS = time.monotonic_ns()     # reset after the history is preloaded
+PRELOADED = 0
+OFFSET = 0                          # live time 0 = end of the preloaded history (ms)
 os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
 access_log = open(os.path.join(HERE, "logs", "access.log"), "a", buffering=1)
 stats = {"last_t": 0, "clamped": 0, "rejected": 0}
@@ -41,7 +47,7 @@ feed = collections.deque(maxlen=30)  # last 30 events, for the dashboard
 
 
 def now_ms():
-    return (time.monotonic_ns() - START_NS) // 1_000_000
+    return OFFSET + (time.monotonic_ns() - START_NS) // 1_000_000
 
 
 def log_event(etype, status, method, path, who):
@@ -213,8 +219,8 @@ def admin(method, path, q):
         with li_lock:
             now = now_ms()
             errors = [lib.li_count(i, i, max(0, now - 60000), now) for i in range(16, 32)]
-            out = {"now": now, "size": lib.li_size(), "last_rebuild_ms": lib.li_last_rebuild_ms(),
-                   "errors": errors, "feed": list(feed)[::-1], **stats}
+            out = {"now": now, "offset": OFFSET, "preloaded": PRELOADED, "size": lib.li_size(),
+                   "last_rebuild_ms": lib.li_last_rebuild_ms(), "errors": errors, "feed": list(feed)[::-1], **stats}
         out["outage_left"] = max(0, round(outage_until - time.monotonic()))
         return 200, out, None
     if path == "/api/outage" and method == "POST":
@@ -230,14 +236,12 @@ def admin(method, path, q):
             now = now_ms()
             A, B = (max(0, now - arg["n"] * 1000), now) if "n" in arg else (arg.get("a", 0), arg.get("b", now))
             A, B = (min(max(0, v), 2**64 - 1) for v in (A, B))
-            t0 = time.perf_counter_ns()
-            got = lib.li_count(x, y, A, B)
-            t1 = time.perf_counter_ns()
-            want = lib.li_count_brute(x, y, A, B)
-            t2 = time.perf_counter_ns()
+            ns_index, ns_brute = ctypes.c_uint64(), ctypes.c_uint64()   # timed inside C
+            got = lib.li_count_ns(x, y, A, B, ctypes.byref(ns_index))
+            want = lib.li_count_brute_ns(x, y, A, B, ctypes.byref(ns_brute))
             size = lib.li_size()
-        return 200, {"x": x, "y": y, "A": A, "B": B, "size": size, "index": got, "brute": want,
-                     "match": got == want, "index_us": (t1 - t0) / 1000, "brute_us": (t2 - t1) / 1000}, None
+        return 200, {"x": x, "y": y, "A": A, "B": B, "size": size, "index": got, "brute": want, "match": got == want,
+                     "index_ns": ns_index.value, "brute_ns": ns_brute.value}, None
     return None
 
 
@@ -340,7 +344,17 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--rate", type=float, default=100, help="simulated events per second (0 = off)")
+    ap.add_argument("--preload", type=int, default=2_000_000, help="past records to preload (0 = none)")
+    ap.add_argument("--history-days", type=float, default=7, help="time span of the preloaded records")
     args = ap.parse_args()
+    if args.preload > 0:
+        t0 = time.perf_counter()
+        span = int(args.history_days * 86_400_000)
+        lib.li_preload(args.preload, span, 1)
+        PRELOADED, OFFSET, START_NS = args.preload, span, time.monotonic_ns()
+        stats["last_t"] = OFFSET
+        print(f"preloaded {args.preload:,} records over {args.history_days:g} days in "
+              f"{time.perf_counter() - t0:.2f} s (index rebuild {lib.li_last_rebuild_ms():.1f} ms)", flush=True)
     if args.rate > 0:
         threading.Thread(target=simulate, args=(args.rate,), daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)

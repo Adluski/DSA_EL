@@ -30,6 +30,7 @@
   label { font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
   select, input { font: inherit; padding: 5px; border: 1px solid var(--line); border-radius: 6px; }
   input[type=number] { width: 120px; }
+  .hint { color: var(--muted); font-size: 13px; margin: 0 0 10px; }
   .ok { color: var(--accent); font-weight: 700; }
   .mismatch { color: #fff; background: var(--bad); font-weight: 700; padding: 0 4px; }
 </style>
@@ -37,7 +38,7 @@
 <body>
 <header>
   <h1>Shop Log Dashboard</h1>
-  <div class="stat"><b id="size">-</b><span>total records</span></div>
+  <div class="stat"><b id="size">-</b><span id="history">total records</span></div>
   <div class="stat"><b id="rebuild">-</b><span>last index rebuild</span></div>
   <div class="stat"><b id="clamped">-</b><span>clamped / rejected</span></div>
   <div id="outage">OUTAGE OFF</div>
@@ -46,7 +47,7 @@
 <main>
   <section class="card">
     <h2>Live feed (last 30 events)</h2>
-    <div class="scroll"><table><thead><tr><th>time</th><th>event</th><th>status</th><th>request</th><th>from</th></tr></thead>
+    <div class="scroll"><table><thead><tr><th>live time</th><th>event</th><th>status</th><th>request</th><th>from</th></tr></thead>
     <tbody id="feed"></tbody></table></div>
   </section>
   <section class="card">
@@ -63,25 +64,31 @@
       <label>B (ms)<input type="number" id="b" min="0" placeholder="now"></label>
       <button>Run query</button>
     </form>
+    <p class="hint" id="clockhint"></p>
     <div class="scroll"><table><thead><tr><th>types</th><th>A..B (ms)</th><th>records</th><th>C index</th><th>brute force</th>
-      <th>check</th><th>index time</th><th>brute time</th></tr></thead><tbody id="results"></tbody></table></div>
+      <th>check</th><th>C index time</th><th>brute-force time</th><th>speedup</th></tr></thead><tbody id="results"></tbody></table></div>
   </section>
 </main>
 <script>
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const clock = (ms) => (ms / 1000).toFixed(3) + " s";
-let NAMES = [];
+const dur = (ns) => ns >= 1e6 ? (ns / 1e6).toFixed(2) + " ms" : ns >= 1e3 ? (ns / 1e3).toFixed(1) + " µs" : ns + " ns";
+let NAMES = [], OFFSET = 0;
 
 async function tick() {
   try {
     const s = await (await fetch("/api/status")).json();
     $("#size").textContent = s.size.toLocaleString();
+    OFFSET = s.offset;
+    $("#history").textContent = s.preloaded ? `total records · history: ${s.preloaded.toLocaleString()} records preloaded` : "total records";
+    $("#clockhint").textContent = `A and B are ms on the index clock: ` + (s.offset ? `history 0 – ${(s.offset - 1).toLocaleString()}, ` : "") +
+      `live from ${s.offset.toLocaleString()}, now ${s.now.toLocaleString()}. Times below are measured inside C.`;
     $("#rebuild").textContent = s.last_rebuild_ms ? s.last_rebuild_ms.toFixed(2) + " ms" : "not yet";
     $("#clamped").textContent = s.clamped + " / " + s.rejected;
     $("#outage").textContent = s.outage_left ? `OUTAGE ON (${s.outage_left} s left)` : "OUTAGE OFF";
     $("#outage").className = s.outage_left ? "on" : "";
-    $("#feed").innerHTML = s.feed.map((e) => `<tr class="${e.type >= 16 ? "err" : ""}"><td>${clock(e.t)}</td>
+    $("#feed").innerHTML = s.feed.map((e) => `<tr class="${e.type >= 16 ? "err" : ""}"><td>${clock(e.t - OFFSET)}</td>
       <td>${esc(NAMES[e.type])}</td><td>${e.status}</td><td>${esc(e.method + " " + e.path)}</td><td>${esc(e.who)}</td></tr>`).join("");
     const max = Math.max(1, ...s.errors);
     $("#errors").innerHTML = s.errors.map((c, i) => `<tr class="${c ? "err" : ""}"><td>${16 + i} ${esc(NAMES[16 + i])}</td>
@@ -101,7 +108,7 @@ async function query(e) {
   $("#results").insertAdjacentHTML("afterbegin", `<tr><td>${r.x}..${r.y}</td><td>${r.A}..${r.B}</td>
     <td>${r.size.toLocaleString()}</td><td>${r.index}</td><td>${r.brute}</td>
     <td>${r.match ? '<span class="ok">match</span>' : '<span class="mismatch">MISMATCH</span>'}</td>
-    <td>${r.index_us.toFixed(1)} µs</td><td>${r.brute_us.toFixed(1)} µs</td></tr>`);
+    <td>${dur(r.index_ns)}</td><td>${dur(r.brute_ns)}</td><td>${(r.brute_ns / Math.max(1, r.index_ns)).toFixed(0)}×</td></tr>`);
 }
 
 (async () => {

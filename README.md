@@ -55,4 +55,8 @@ Then open http://localhost:8080 (the shop) and http://localhost:8080/dashboard.
   query form that checks the C index answer against brute force.
   "Start outage" makes product and checkout requests fail with
   `DB_TIMEOUT_500` / `SLOW_RESPONSE` for 60 s.
+- At startup 2,000,000 past records (7 days, about 5% errors) are preloaded
+  before the live clock, so queries show the index against brute force at
+  scale (`--preload N`, `--history-days D`; `--preload 0` for none). Query
+  times on the dashboard are measured inside C.
 - `make -C live test` (sanitizers) and `make -C live bench` (rebuild time).
